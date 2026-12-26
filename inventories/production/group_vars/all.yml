@@ -1,0 +1,11 @@
+environment_name: production
+
+ansible_user: docker
+ansible_become: false
+
+docker_daemon_mode: rootless
+docker_become: false
+
+deployment_root: /home/docker/apps
+deployment_owner: docker
+deployment_group: docker

@@ -1,0 +1,8 @@
+---
+- name: Deploy application with Docker Compose
+  hosts: all
+  gather_facts: true
+  become: false
+
+  roles:
+    - role: docker_compose_deploy

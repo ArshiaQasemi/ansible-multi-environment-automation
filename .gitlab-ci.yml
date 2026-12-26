@@ -1,0 +1,427 @@
+spec:
+  inputs:
+    environment:
+      type: string
+      description: "Environment selected by the application pipeline."
+      options:
+        - development
+        - staging
+        - production
+      default: development
+---
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "pipeline"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - when: never
+
+stages:
+  - deploy
+
+variables:
+  ANSIBLE_CONFIG: "$CI_PROJECT_DIR/ansible.cfg"
+  ANSIBLE_LOCAL_TEMP: "$CI_PROJECT_DIR/.ansible/tmp"
+  ANSIBLE_REMOTE_TEMP: "~/.ansible/tmp"
+  ANSIBLE_HOST_KEY_CHECKING: "True"
+
+.deploy_template:
+  stage: deploy
+  image:
+    name: cytopia/ansible:2.17
+    entrypoint: [""]
+  interruptible: false
+  timeout: 30m
+  resource_group: "deploy-$APP_NAME-$SOURCE_REF_SLUG-$[[ inputs.environment ]]"
+
+  before_script:
+    - |
+        set -eu
+        ALPINE_VERSION="$(cut -d. -f1,2 /etc/alpine-release)"
+        printf '%s\n' \
+          "http://your-repository/repository/alpine-proxy/v${ALPINE_VERSION}/main" \
+          "http://your-repository/repository/alpine-proxy/v${ALPINE_VERSION}/community" \
+          > /etc/apk/repositories
+        apk update
+
+    - apk add --no-cache ca-certificates curl jq openssh-client-default
+
+    # ANSIBLE_SSH_PRIVATE_KEY and SSH_KNOWN_HOSTS must both be GitLab File variables.
+    - test -n "${ANSIBLE_SSH_PRIVATE_KEY:-}"
+    - test -s "$ANSIBLE_SSH_PRIVATE_KEY"
+    - test -n "${SSH_KNOWN_HOSTS:-}"
+    - test -s "$SSH_KNOWN_HOSTS"
+
+    - mkdir -p "$HOME/.ssh" "$CI_PROJECT_DIR/.ansible/tmp"
+    - chmod 700 "$HOME/.ssh"
+    - tr -d '\r' < "$ANSIBLE_SSH_PRIVATE_KEY" > "$HOME/.ssh/deploy_key"
+    - printf '\n' >> "$HOME/.ssh/deploy_key"
+    - chmod 600 "$HOME/.ssh/deploy_key"
+    - ssh-keygen -y -f "$HOME/.ssh/deploy_key" > /dev/null
+    - install -m 600 "$SSH_KNOWN_HOSTS" "$HOME/.ssh/known_hosts"
+
+    - |
+        set -eu
+        ansible-galaxy collection install \
+          --requirements-file requirements.yml \
+          --server nexus \
+          --timeout 60 \
+          --collections-path "$CI_PROJECT_DIR/collections"
+        ansible-galaxy collection list \
+          --collections-path "$CI_PROJECT_DIR/collections"
+
+    - ansible --version
+
+  script:
+    - |
+      set -eu
+
+      # 1. Select the inventory using the validated pipeline input.
+      DEPLOY_ENVIRONMENT="$[[ inputs.environment ]]"
+      INVENTORY="inventories/${DEPLOY_ENVIRONMENT}/hosts.yml"
+
+      # 2. Check the metadata sent by the application pipeline.
+      : "${APP_NAME:?APP_NAME is required}"
+      : "${DEPLOYMENT_KIND:?DEPLOYMENT_KIND is required}"
+      : "${SOURCE_REF_SLUG:?SOURCE_REF_SLUG is required}"
+      : "${SOURCE_PROJECT_ID:?SOURCE_PROJECT_ID is required}"
+      : "${SOURCE_COMMIT:?SOURCE_COMMIT is required}"
+      : "${COMPOSE_PATH:?COMPOSE_PATH is required}"
+      : "${APP_IMAGE:?APP_IMAGE is required}"
+      : "${REGISTRY_USERNAME:?REGISTRY_USERNAME is required}"
+      : "${REGISTRY_PASSWORD:?REGISTRY_PASSWORD is required}"
+
+      printf '%s' "$APP_NAME" | grep -Eq '^[a-z0-9][a-z0-9-]{0,62}$' || {
+        echo "ERROR: Invalid APP_NAME: $APP_NAME" >&2; exit 1;
+      }
+      printf '%s' "$SOURCE_PROJECT_ID" | grep -Eq '^[0-9]{1,12}$' || {
+        echo "ERROR: Invalid SOURCE_PROJECT_ID" >&2; exit 1;
+      }
+      printf '%s' "$SOURCE_COMMIT" | grep -Eq '^[a-f0-9]{40}$' || {
+        echo "ERROR: Invalid SOURCE_COMMIT" >&2; exit 1;
+      }
+      printf '%s' "$APP_IMAGE" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,254}$' || {
+        echo "ERROR: Invalid APP_IMAGE" >&2; exit 1;
+      }
+      printf '%s' "$SOURCE_REF_SLUG" | grep -Eq '^[a-z0-9][a-z0-9-]{0,62}$' || {
+        echo "ERROR: Invalid SOURCE_REF_SLUG" >&2; exit 1;
+      }
+
+      # 3. Allow only the intended branch and environment combinations.
+      case "${DEPLOYMENT_KIND}:${DEPLOY_ENVIRONMENT}:${SOURCE_REF_SLUG}" in
+        stable:development:develop) ;;
+        stable:staging:staging) ;;
+        stable:production:main) ;;
+        review:development:feat-*|review:development:hotfix-*) ;;
+        *)
+          echo "ERROR: Branch '${SOURCE_REF_SLUG}' cannot deploy as '${DEPLOYMENT_KIND}' to '${DEPLOY_ENVIRONMENT}'." >&2
+          exit 1
+          ;;
+      esac
+
+      # 4. Validate the application Compose file path.
+      case "$COMPOSE_PATH" in
+        /*|..|../*|*/../*|*/..)
+          echo "ERROR: Invalid COMPOSE_PATH" >&2
+          exit 1
+          ;;
+        *.yaml|*.yml) ;;
+        *)
+          echo "ERROR: COMPOSE_PATH must end in .yaml or .yml" >&2
+          exit 1
+          ;;
+      esac
+      printf '%s' "$COMPOSE_PATH" | grep -Eq '^[A-Za-z0-9._/-]+$' || {
+        echo "ERROR: Invalid characters in COMPOSE_PATH" >&2; exit 1;
+      }
+
+      # 5. Confirm that the selected inventory exists.
+      echo "[CHECK 1] Loading inventory: $INVENTORY"
+      test -f "$INVENTORY" || {
+        echo "ERROR: Inventory file not found: $INVENTORY" >&2; exit 1;
+      }
+
+      # 6. Ask Ansible to load hosts.yml and its host_vars/group_vars.
+      # Inventory JSON is kept in memory; no JSON config or temp file is created.
+      echo "[CHECK 2] Loading Ansible inventory and host_vars"
+      if ! INVENTORY_DATA="$(ansible-inventory -i "$INVENTORY" --list)"; then
+        echo "ERROR: ansible-inventory failed to load '$INVENTORY'. See the Ansible error above." >&2
+        exit 1
+      fi
+      echo "[CHECK 2] Ansible inventory command completed"
+
+      # 7. Confirm that Ansible returned valid JSON with a hostvars object.
+      if ! printf '%s\n' "$INVENTORY_DATA" | jq -e '
+        type == "object" and (._meta.hostvars | type == "object")
+      ' > /dev/null; then
+        echo "ERROR: ansible-inventory output is not valid JSON or has no _meta.hostvars object." >&2
+        exit 1
+      fi
+
+      # 8. Print host aliases and registered application keys only (no secrets).
+      echo "[CHECK 3] Applications registered in this environment:"
+      if ! REGISTERED_APPS="$(printf '%s\n' "$INVENTORY_DATA" | jq -r '
+        ._meta.hostvars
+        | to_entries[]
+        | . as $host
+        | ($host.value.applications // {}) as $apps
+        | if ($apps | type) == "object" then
+            "\($host.key): \(($apps | keys | join(", ")))"
+          else
+            "\($host.key): <applications must be a YAML mapping; found \($apps | type)>"
+          end
+      ')"; then
+        echo "ERROR: Could not read application mappings from inventory host_vars." >&2
+        exit 1
+      fi
+      if [ -n "$REGISTERED_APPS" ]; then
+        printf '%s\n' "$REGISTERED_APPS"
+      else
+        echo "<no inventory hosts were loaded>"
+      fi
+
+      # 9. Find the BASE application name in host_vars.
+      # A review instance name is created only after the base application is found.
+      echo "[CHECK 4] Searching for base application key '$APP_NAME'"
+      if ! APP_MATCHES="$(printf '%s\n' "$INVENTORY_DATA" | jq -c --arg app "$APP_NAME" '
+        [
+          (._meta.hostvars // {} | to_entries[]) as $host
+          | ($host.value.applications // {}) as $apps
+          | select(($apps | type) == "object" and ($apps | has($app)))
+          | {
+              target_host: $host.key,
+              application: $apps[$app]
+            }
+        ]
+      ')"; then
+        echo "ERROR: jq failed while searching application mappings." >&2
+        exit 1
+      fi
+
+      MATCH_COUNT="$(printf '%s\n' "$APP_MATCHES" | jq -r 'length')"
+      echo "[CHECK 4] Matching hosts for '$APP_NAME': $MATCH_COUNT"
+
+      if [ "$MATCH_COUNT" -ne 1 ]; then
+        echo "ERROR: Expected exactly one host assignment for '$APP_NAME' in '$DEPLOY_ENVIRONMENT'; found $MATCH_COUNT." >&2
+        echo "Check the host_vars file for one of the host aliases printed above." >&2
+        echo "The key under 'applications:' must be exactly '$APP_NAME' (not the review instance name)." >&2
+        exit 1
+      fi
+
+      APP_MATCH="$(printf '%s\n' "$APP_MATCHES" | jq -c '.[0]')"
+      TARGET_HOST="$(printf '%s\n' "$APP_MATCH" | jq -er '.target_host')"
+      EXPECTED_PROJECT_ID="$(printf '%s\n' "$APP_MATCH" | jq -er '.application.source_project_id | tostring')"
+      APP_CONTAINER_PORT="$(printf '%s\n' "$APP_MATCH" | jq -er '.application.container_port | tostring')"
+      COMPOSE_SERVICE="$(printf '%s\n' "$APP_MATCH" | jq -er '.application.compose_service')"
+
+      # 10. Verify that the request came from the registered GitLab project.
+      if [ "$SOURCE_PROJECT_ID" != "$EXPECTED_PROJECT_ID" ]; then
+        echo "ERROR: Source project ID '$SOURCE_PROJECT_ID' is not registered for '$APP_NAME'." >&2
+        exit 1
+      fi
+
+      # 11. Select the fixed port or review port range and calculate the instance name.
+      case "$DEPLOYMENT_KIND" in
+        stable)
+          APP_HTTP_PORT="$(printf '%s\n' "$APP_MATCH" | jq -er '.application.stable_port | tostring')"
+          DEPLOYMENT_INSTANCE="$APP_NAME"
+          ;;
+        review)
+          if [ "$DEPLOY_ENVIRONMENT" != "development" ]; then
+            echo "ERROR: Review deployments are allowed only in development." >&2
+            exit 1
+          fi
+          printf '%s' "$SOURCE_REF_SLUG" | grep -Eq '^(feat|hotfix)-[a-z0-9]+(-[a-z0-9]+)*$' || {
+            echo "ERROR: Review source branch must start with feat- or hotfix-." >&2; exit 1;
+          }
+          APP_HTTP_PORT="$(printf '%s\n' "$APP_MATCH" | jq -er '.application.review_port_range | tostring')"
+          DEPLOYMENT_INSTANCE="${APP_NAME}-${SOURCE_REF_SLUG}"
+          ;;
+        *)
+          echo "ERROR: Invalid DEPLOYMENT_KIND: $DEPLOYMENT_KIND" >&2
+          exit 1
+          ;;
+      esac
+
+      # 12. Validate resolved host, deployment name, service and container port.
+      printf '%s' "$TARGET_HOST" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' || {
+        echo "ERROR: Invalid target host alias" >&2; exit 1;
+      }
+      printf '%s' "$DEPLOYMENT_INSTANCE" | grep -Eq '^[a-z0-9][a-z0-9-]{0,62}$' || {
+        echo "ERROR: Invalid deployment instance name" >&2; exit 1;
+      }
+      printf '%s' "$COMPOSE_SERVICE" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_-]*$' || {
+        echo "ERROR: Invalid Compose service name" >&2; exit 1;
+      }
+      printf '%s' "$APP_CONTAINER_PORT" | grep -Eq '^[0-9]{1,5}$' || {
+        echo "ERROR: Invalid container port" >&2; exit 1;
+      }
+      [ "$APP_CONTAINER_PORT" -ge 1 ] && [ "$APP_CONTAINER_PORT" -le 65535 ] || {
+        echo "ERROR: Container port must be between 1 and 65535" >&2; exit 1;
+      }
+
+      # 13. Validate the fixed host port or review port range.
+      if printf '%s' "$APP_HTTP_PORT" | grep -Eq '^[0-9]{1,5}$'; then
+        [ "$APP_HTTP_PORT" -ge 1 ] && [ "$APP_HTTP_PORT" -le 65535 ] || {
+          echo "ERROR: Host port must be between 1 and 65535" >&2; exit 1;
+        }
+      elif printf '%s' "$APP_HTTP_PORT" | grep -Eq '^[0-9]{1,5}-[0-9]{1,5}$'; then
+        PORT_START="${APP_HTTP_PORT%-*}"
+        PORT_END="${APP_HTTP_PORT#*-}"
+        [ "$PORT_START" -ge 1 ] && [ "$PORT_START" -le 65535 ] || {
+          echo "ERROR: Invalid first port in review range" >&2; exit 1;
+        }
+        [ "$PORT_END" -ge 1 ] && [ "$PORT_END" -le 65535 ] || {
+          echo "ERROR: Invalid last port in review range" >&2; exit 1;
+        }
+        [ "$PORT_START" -lt "$PORT_END" ] || {
+          echo "ERROR: Review port range start must be less than its end" >&2; exit 1;
+        }
+      else
+        echo "ERROR: Invalid host port or port range: $APP_HTTP_PORT" >&2
+        exit 1
+      fi
+
+      # 14. Read the selected host's variables and validate its registry prefix.
+      if ! HOST_CONFIG="$(ansible-inventory -i "$INVENTORY" --host "$TARGET_HOST")"; then
+        echo "ERROR: Could not read inventory variables for $TARGET_HOST" >&2
+        exit 1
+      fi
+
+      printf '%s\n' "$HOST_CONFIG" | jq -e --arg env "$DEPLOY_ENVIRONMENT" '
+        .ansible_host != null
+        and .ansible_host != ""
+        and .environment_name == $env
+        and .container_registry_image_prefix != null
+        and .container_registry_image_prefix != ""
+      ' > /dev/null || {
+        echo "ERROR: Missing host address, environment name, or registry image prefix for $TARGET_HOST." >&2
+        exit 1;
+      }
+
+      REGISTRY_IMAGE_PREFIX="$(printf '%s\n' "$HOST_CONFIG" | jq -er '.container_registry_image_prefix')"
+      case "$APP_IMAGE" in
+        "$REGISTRY_IMAGE_PREFIX"*) ;;
+        *)
+          echo "ERROR: APP_IMAGE does not use the registry prefix configured for $TARGET_HOST." >&2
+          exit 1
+          ;;
+      esac
+
+      echo "========== DEPLOYMENT MAPPING =========="
+      echo "Application:     $APP_NAME"
+      echo "Instance:        $DEPLOYMENT_INSTANCE"
+      echo "Type:            $DEPLOYMENT_KIND"
+      echo "Environment:     $DEPLOY_ENVIRONMENT"
+      echo "Target host:     $TARGET_HOST"
+      echo "Published port:  $APP_HTTP_PORT"
+      echo "Container port:  $APP_CONTAINER_PORT"
+      echo "========================================"
+
+      # 15. Download the Compose file from the exact application commit.
+      COMPOSE_PATH_ENCODED="$(printf '%s' "$COMPOSE_PATH" | sed 's#/#%2F#g')"
+      curl --fail --silent --show-error --location \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        "${CI_API_V4_URL}/projects/${SOURCE_PROJECT_ID}/repository/files/${COMPOSE_PATH_ENCODED}/raw?ref=${SOURCE_COMMIT}" \
+        --output "$CI_PROJECT_DIR/compose.yaml"
+      test -s "$CI_PROJECT_DIR/compose.yaml"
+
+      # 16. Create the Compose interpolation .env file.
+      {
+        printf 'APP_IMAGE=%s\n' "$APP_IMAGE"
+        printf 'APP_HTTP_PORT=%s\n' "$APP_HTTP_PORT"
+        printf 'APP_CONTAINER_PORT=%s\n' "$APP_CONTAINER_PORT"
+
+        if [ -n "${COMPOSE_ENV_OVERRIDES:-}" ]; then
+          printf '%s\n' "$COMPOSE_ENV_OVERRIDES" | awk -F= '
+            /^[[:space:]]*$/ { next }
+            NF < 2 { exit 1 }
+            $1 !~ /^[A-Za-z_][A-Za-z0-9_]*$/ { exit 1 }
+            $1 == "APP_IMAGE" || $1 == "APP_HTTP_PORT" || $1 == "APP_CONTAINER_PORT" { exit 1 }
+          ' || {
+            echo "ERROR: Invalid COMPOSE_ENV_OVERRIDES or attempt to override a reserved variable." >&2
+            exit 1
+          }
+          printf '%s\n' "$COMPOSE_ENV_OVERRIDES"
+        fi
+      } > "$CI_PROJECT_DIR/compose.env"
+      chmod 600 "$CI_PROJECT_DIR/compose.env"
+
+      # Check that any additional image variables use the approved Nexus prefix.
+      while IFS='=' read -r key value; do
+        case "$key" in
+          *_IMAGE)
+            case "$value" in
+              "$REGISTRY_IMAGE_PREFIX"*) ;;
+              *)
+                echo "ERROR: $key must use the approved registry prefix." >&2
+                exit 1
+                ;;
+            esac
+            ;;
+        esac
+      done < "$CI_PROJECT_DIR/compose.env"
+
+      # 17. Prepare the optional runtime environment file.
+      if [ -n "${APP_RUNTIME_ENV_FILE:-}" ]; then
+        test -s "$APP_RUNTIME_ENV_FILE"
+        cp "$APP_RUNTIME_ENV_FILE" "$CI_PROJECT_DIR/runtime.env"
+      else
+        : > "$CI_PROJECT_DIR/runtime.env"
+      fi
+      chmod 600 "$CI_PROJECT_DIR/runtime.env"
+
+      # 18. Check playbook syntax before connecting to the destination.
+      ansible-playbook \
+        -i "$INVENTORY" \
+        playbooks/deploy.yml \
+        --limit "$TARGET_HOST" \
+        --syntax-check
+
+      # 19. Deploy the selected application instance.
+      ansible-playbook \
+        -i "$INVENTORY" \
+        playbooks/deploy.yml \
+        --limit "$TARGET_HOST" \
+        --private-key "$HOME/.ssh/deploy_key" \
+        --extra-vars "deployment_environment=$DEPLOY_ENVIRONMENT" \
+        --extra-vars "deployment_app=$DEPLOYMENT_INSTANCE" \
+        --extra-vars "deployment_image=$APP_IMAGE" \
+        --extra-vars "deployment_http_port=$APP_HTTP_PORT" \
+        --extra-vars "deployment_container_port=$APP_CONTAINER_PORT" \
+        --extra-vars "deployment_compose_service=$COMPOSE_SERVICE" \
+        --extra-vars "deployment_kind=$DEPLOYMENT_KIND" \
+        --extra-vars "deployment_compose_file=$CI_PROJECT_DIR/compose.yaml" \
+        --extra-vars "deployment_compose_env_file=$CI_PROJECT_DIR/compose.env" \
+        --extra-vars "deployment_runtime_env_file=$CI_PROJECT_DIR/runtime.env"
+
+# Runner tags are fixed in the central deployment project.
+deploy-development:
+  extends: .deploy_template
+  tags:
+    - gitlab-runner-dev
+  environment:
+    name: "$APP_NAME/$SOURCE_REF_SLUG/development"
+  rules:
+    - if: '"$[[ inputs.environment ]]" == "development"'
+
+deploy-staging:
+  extends: .deploy_template
+  tags:
+    - ansible-staging
+  environment:
+    name: "$APP_NAME/$SOURCE_REF_SLUG/staging"
+  rules:
+    - if: '"$[[ inputs.environment ]]" == "staging"'
+
+deploy-production:
+  extends: .deploy_template
+  tags:
+    - ansible-production
+  environment:
+    name: "$APP_NAME/$SOURCE_REF_SLUG/production"
+  allow_failure: false
+  rules:
+    - if: '"$[[ inputs.environment ]]" == "production"'
+      when: manual
+      allow_failure: false

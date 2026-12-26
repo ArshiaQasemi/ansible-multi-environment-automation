@@ -1,0 +1,238 @@
+---
+- name: Validate the deployment request and environment configuration
+  ansible.builtin.assert:
+    that:
+      - deployment_environment == environment_name
+      - deployment_app is match('^[a-z0-9][a-z0-9-]{0,62}$')
+      - deployment_image is string
+      - deployment_image.startswith(container_registry_image_prefix)
+      - deployment_http_port is defined
+      - deployment_container_port is defined
+      - deployment_compose_service is defined
+      - deployment_compose_service is match('^[A-Za-z0-9][A-Za-z0-9_-]*$')
+      - (deployment_container_port | int) >= 1
+      - (deployment_container_port | int) <= 65535
+      - docker_daemon_mode in ['rootful', 'rootless']
+      - deployment_compose_file is defined
+      - deployment_compose_env_file is defined
+      - deployment_runtime_env_file is defined
+      - not (docker_become | default(false) | bool)
+      - >-
+        (
+          (deployment_http_port | string) is match('^[0-9]{1,5}$')
+          and (deployment_http_port | int) >= 1
+          and (deployment_http_port | int) <= 65535
+        )
+        or
+        (
+          (deployment_http_port | string) is match('^[0-9]{1,5}-[0-9]{1,5}$')
+          and ((deployment_http_port | string).split('-')[0] | int) >= 1
+          and ((deployment_http_port | string).split('-')[0] | int) <= 65535
+          and ((deployment_http_port | string).split('-')[1] | int) >= 1
+          and ((deployment_http_port | string).split('-')[1] | int) <= 65535
+          and ((deployment_http_port | string).split('-')[0] | int)
+              < ((deployment_http_port | string).split('-')[1] | int)
+        )
+      - >-
+        (docker_daemon_mode == 'rootful'
+         and docker_socket == 'unix:///var/run/docker.sock')
+        or
+        (docker_daemon_mode == 'rootless'
+         and ansible_user_uid is defined
+         and (ansible_user_uid | int) > 0)
+    fail_msg: >-
+      Invalid deployment configuration. Check the application name, image,
+      published port or port range, container port, Compose service,
+      Docker mode, Docker socket, and privilege-escalation settings.
+
+- name: Set the Docker socket for rootful Docker
+  ansible.builtin.set_fact:
+    effective_docker_host: "{{ docker_socket }}"
+  when: docker_daemon_mode == 'rootful'
+
+- name: Set the Docker socket for rootless Docker
+  ansible.builtin.set_fact:
+    effective_docker_host: "unix:///run/user/{{ ansible_user_uid }}/docker.sock"
+  when: docker_daemon_mode == 'rootless'
+
+- name: Set a Docker credential directory unique to this deployment
+  ansible.builtin.set_fact:
+    effective_docker_config_dir: >-
+      {{ ansible_user_dir }}/.ansible/docker-auth/{{ deployment_environment }}/{{ deployment_app }}
+
+- name: Check that the Compose file exists on the Ansible runner
+  ansible.builtin.stat:
+    path: "{{ deployment_compose_file }}"
+  delegate_to: localhost
+  become: false
+  register: compose_file_on_runner
+
+- name: Check that the Compose interpolation file exists on the Ansible runner
+  ansible.builtin.stat:
+    path: "{{ deployment_compose_env_file }}"
+  delegate_to: localhost
+  become: false
+  register: compose_env_file_on_runner
+
+- name: Check that the runtime environment file exists on the Ansible runner
+  ansible.builtin.stat:
+    path: "{{ deployment_runtime_env_file }}"
+  delegate_to: localhost
+  become: false
+  register: runtime_env_file_on_runner
+
+- name: Stop if one of the files needed for deployment is missing
+  ansible.builtin.assert:
+    that:
+      - compose_file_on_runner.stat.exists
+      - compose_file_on_runner.stat.isreg
+      - compose_env_file_on_runner.stat.exists
+      - compose_env_file_on_runner.stat.isreg
+      - runtime_env_file_on_runner.stat.exists
+      - runtime_env_file_on_runner.stat.isreg
+    fail_msg: >-
+      The Compose file or one of its environment files is missing from the runner.
+
+- name: Create the application deployment root
+  ansible.builtin.file:
+    path: "{{ deployment_root }}"
+    state: directory
+    owner: "{{ deployment_owner }}"
+    group: "{{ deployment_group }}"
+    mode: '0750'
+  become: false
+
+- name: Create the application deployment directory
+  ansible.builtin.file:
+    path: "{{ app_deploy_dir }}"
+    state: directory
+    owner: "{{ deployment_owner }}"
+    group: "{{ deployment_group }}"
+    mode: '0750'
+
+- name: Copy the application Compose file to the destination host
+  ansible.builtin.copy:
+    src: "{{ deployment_compose_file }}"
+    dest: "{{ app_deploy_dir }}/compose.yaml"
+    owner: "{{ deployment_owner }}"
+    group: "{{ deployment_group }}"
+    mode: '0644'
+
+- name: Copy the Compose interpolation file to the destination host
+  ansible.builtin.copy:
+    src: "{{ deployment_compose_env_file }}"
+    dest: "{{ app_deploy_dir }}/.env"
+    owner: "{{ deployment_owner }}"
+    group: "{{ deployment_group }}"
+    mode: '0600'
+  no_log: true
+
+- name: Copy the application's runtime environment file to the destination host
+  ansible.builtin.copy:
+    src: "{{ deployment_runtime_env_file }}"
+    dest: "{{ app_deploy_dir }}/.runtime.env"
+    owner: "{{ deployment_owner }}"
+    group: "{{ deployment_group }}"
+    mode: '0600'
+  no_log: true
+
+- name: Create a temporary Docker credential directory
+  ansible.builtin.file:
+    path: "{{ effective_docker_config_dir }}"
+    state: directory
+    owner: "{{ deployment_owner }}"
+    group: "{{ deployment_group }}"
+    mode: '0700'
+
+- name: Validate and deploy the Compose application
+  become: false
+  block:
+    - name: Check that the selected Docker daemon is reachable
+      ansible.builtin.command:
+        argv:
+          - docker
+          - info
+      environment:
+        DOCKER_HOST: "{{ effective_docker_host }}"
+      changed_when: false
+
+    - name: Validate the Compose configuration before deployment
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - config
+          - --quiet
+        chdir: "{{ app_deploy_dir }}"
+      environment:
+        DOCKER_HOST: "{{ effective_docker_host }}"
+        DOCKER_CONFIG: "{{ effective_docker_config_dir }}"
+      changed_when: false
+
+    - name: Log in to the container registry on the destination host
+      ansible.builtin.command:
+        argv:
+          - docker
+          - login
+          - "{{ container_registry_host }}"
+          - --username
+          - "{{ lookup('env', 'REGISTRY_USERNAME') }}"
+          - --password-stdin
+        stdin: "{{ lookup('env', 'REGISTRY_PASSWORD') }}"
+      environment:
+        DOCKER_HOST: "{{ effective_docker_host }}"
+        DOCKER_CONFIG: "{{ effective_docker_config_dir }}"
+      changed_when: false
+      no_log: true
+
+    - name: Deploy or update the application using Docker Compose
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_deploy_dir }}"
+        project_name: "{{ deployment_app }}"
+        files:
+          - compose.yaml
+        state: "{{ compose_project_state }}"
+        pull: "{{ compose_pull_policy }}"
+        recreate: auto
+        remove_orphans: "{{ compose_remove_orphans }}"
+        docker_host: "{{ effective_docker_host }}"
+        wait: true
+        wait_timeout: "{{ compose_wait_timeout }}"
+      environment:
+        DOCKER_HOST: "{{ effective_docker_host }}"
+        DOCKER_CONFIG: "{{ effective_docker_config_dir }}"
+      register: compose_deployment
+
+    - name: Read the published application endpoint
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - port
+          - "{{ deployment_compose_service }}"
+          - "{{ deployment_container_port | string }}"
+        chdir: "{{ app_deploy_dir }}"
+      environment:
+        DOCKER_HOST: "{{ effective_docker_host }}"
+        DOCKER_CONFIG: "{{ effective_docker_config_dir }}"
+      changed_when: false
+      register: published_application_endpoint
+
+    - name: Display the published application endpoint
+      ansible.builtin.debug:
+        msg: >-
+          {{ deployment_app }} is deployed on {{ inventory_hostname }}.
+          Docker published endpoint: {{ published_application_endpoint.stdout | trim }}
+
+  always:
+    - name: Remove temporary registry credentials from the destination host
+      ansible.builtin.file:
+        path: "{{ effective_docker_config_dir }}"
+        state: absent
+      become: false
+
+- name: Display the deployment result
+  ansible.builtin.debug:
+    msg: >-
+      Application {{ deployment_app }} was deployed to {{ inventory_hostname }}
+      in {{ environment_name }} using {{ docker_daemon_mode }} Docker.

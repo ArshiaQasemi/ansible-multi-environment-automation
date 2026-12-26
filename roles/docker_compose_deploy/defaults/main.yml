@@ -1,0 +1,10 @@
+---
+# One directory and one Compose project per application on each destination host.
+app_deploy_dir: "{{ deployment_root }}/{{ deployment_app }}"
+docker_config_dir: "{{ ansible_env.HOME }}/.ansible/docker-auth/{{ deployment_app }}"
+
+# Compose deployment defaults.
+compose_project_state: present
+compose_pull_policy: always
+compose_remove_orphans: true
+compose_wait_timeout: 120

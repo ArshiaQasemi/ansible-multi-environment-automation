@@ -1,0 +1,7 @@
+---
+applications:
+  resida-landing:
+    source_project_id: "300"
+    stable_port: 9007
+    container_port: 3000
+    compose_service: web

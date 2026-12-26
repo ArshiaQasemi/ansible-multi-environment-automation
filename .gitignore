@@ -1,0 +1,24 @@
+# Ansible runtime files
+.ansible/
+collections/
+*.retry
+
+# CI-generated deployment files
+compose.yaml
+compose.env
+runtime.env
+deployment-vars.json
+target-host.json
+
+# Local secrets and SSH material
+.env
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+known_hosts
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store

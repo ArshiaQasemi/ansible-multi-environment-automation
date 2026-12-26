@@ -1,0 +1,9 @@
+ansible_host: 
+
+applications:
+  another-project:
+    source_project_id: "300"
+    stable_port: 9010
+    review_port_range: "11000-11999"
+    container_port: 3000
+    compose_service: web

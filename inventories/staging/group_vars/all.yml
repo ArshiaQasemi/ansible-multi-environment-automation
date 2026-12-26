@@ -1,0 +1,20 @@
+---
+environment_name: staging
+
+# SSH account
+ansible_user: docker
+ansible_become: false
+
+# Rootful Docker without sudo
+docker_daemon_mode: rootful
+docker_become: false
+docker_socket: "unix:///var/run/docker.sock"
+
+# Application directories
+deployment_root: /home/docker/apps
+deployment_owner: docker
+deployment_group: docker
+
+# Nexus registry
+container_registry_host: "your-repository"
+container_registry_image_prefix: "your-repository/"

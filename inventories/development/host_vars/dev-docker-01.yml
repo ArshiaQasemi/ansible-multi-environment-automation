@@ -1,0 +1,10 @@
+ansible_host: 
+
+
+applications:
+  resida-landing:
+    source_project_id: "287"
+    stable_port: 9007
+    review_port_range: "10000-10999"
+    container_port: 3000
+    compose_service: web
